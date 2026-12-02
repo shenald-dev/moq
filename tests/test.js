@@ -423,6 +423,85 @@ async function runTests() {
     failed++;
   }
 
+  // Test 13: Method-prefixed routing edge cases (no GET bleed, basename method prefix, dynamic method prefix)
+  try {
+    const fs = require('fs');
+    assert.deepStrictEqual(moqInstance._parseMockFile('POST-api/users/:id.json'), {
+      method: 'POST',
+      fileRoute: '/api/users/:id',
+      explicitMethod: true
+    });
+    assert.deepStrictEqual(moqInstance._parseMockFile('api/PATCH-users.json'), {
+      method: 'PATCH',
+      fileRoute: '/api/users',
+      explicitMethod: true
+    });
+
+    const rLeak = await request('GET', '/POST-api/users', port);
+    assert.strictEqual(rLeak.status, 404, 'GET /POST-api/users must not serve POST-api/users.json');
+
+    const patchFile = path.join(mocksDir, 'api', 'PATCH-users.json');
+    fs.writeFileSync(patchFile, JSON.stringify({ patchSuccess: true }));
+    try {
+      server.reloadMocks();
+      const rPatch = await request('PATCH', '/api/users', port);
+      assert.strictEqual(rPatch.status, 200);
+      assert.strictEqual(rPatch.body.patchSuccess, true);
+    } finally {
+      if (fs.existsSync(patchFile)) fs.unlinkSync(patchFile);
+      server.reloadMocks();
+    }
+
+    console.log('✅ Method-prefixed routing edge cases');
+    passed++;
+  } catch (e) {
+    console.log('❌ Method-prefixed routing edge cases error', e);
+    failed++;
+  }
+
+  // Test 14: Ephemeral port 0 & unsupported proxy protocol rejection
+  try {
+    const zeroPortServer = new MoqServer({ port: 0, mocksDir, noReload: true });
+    assert.strictEqual(zeroPortServer.port, 0, 'port: 0 should not fall back to 3000');
+
+    const badProxyServer = new MoqServer({
+      port: 0,
+      mocksDir: path.join(__dirname, 'empty-mocks'),
+      proxy: true,
+      proxyTarget: 'ftp://example.com',
+      noReload: true
+    });
+    assert.strictEqual(badProxyServer.parsedProxyTarget, false, 'non-HTTP/HTTPS proxy protocol should be rejected');
+    const badProxyHttp = await new Promise(r => {
+      const s = badProxyServer.app.listen(0, () => r(s));
+    });
+    try {
+      const badPort = badProxyHttp.address().port;
+      const r = await request('GET', '/anything', badPort);
+      assert.strictEqual(r.status, 500);
+    } finally {
+      badProxyHttp.close();
+    }
+
+    console.log('✅ Ephemeral port 0 and proxy protocol validation');
+    passed++;
+  } catch (e) {
+    console.log('❌ Ephemeral port 0 / proxy protocol validation error', e);
+    failed++;
+  }
+
+  // Test 15: package.json start script points to CLI entrypoint
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    assert.strictEqual(pkg.scripts.start, 'node bin/cli.js');
+    assert.strictEqual(pkg.scripts.dev, 'nodemon bin/cli.js');
+    console.log('✅ package.json start/dev scripts reference bin/cli.js');
+    passed++;
+  } catch (e) {
+    console.log('❌ package.json start/dev scripts check failed', e);
+    failed++;
+  }
+
   // Cleanup
   httpServer.close();
 

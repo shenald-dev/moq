@@ -20,7 +20,7 @@ class MoqServer {
   }
 
   constructor(options = {}) {
-    this.port = options.port || 3000;
+    this.port = options.port !== undefined && options.port !== null ? options.port : 3000;
     this.mocksDir = options.mocksDir || './mocks';
     this.proxyMode = options.proxy || false;
     this.proxyTarget = options.proxyTarget;
@@ -29,8 +29,12 @@ class MoqServer {
     if (this.proxyMode && this.proxyTarget) {
       try {
         const parsed = new URL(this.proxyTarget);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error(`Unsupported proxy protocol: ${parsed.protocol}`);
+        }
         this.proxyIsHttps = parsed.protocol === 'https:';
         this.proxyHostname = parsed.hostname;
+        this.proxyHost = parsed.host;
         this.proxyPort = parsed.port || (this.proxyIsHttps ? 443 : 80);
         const trimmed = this._trimTrailingSlashes(parsed.pathname);
         this.proxyBasePath = trimmed === '/' ? '' : trimmed;
@@ -51,6 +55,7 @@ class MoqServer {
     this.app.disable('etag');
     this.mockFilesCache = null;
     this.mockFilesSet = null;
+    this.staticRoutes = null;
     this.dynamicRoutes = null;
     this.routeCache = new Map();
     this.mockDataCache = new Map();
@@ -95,6 +100,88 @@ class MoqServer {
     });
   }
 
+  async _readMockFile(filePath) {
+    let contentPromise = this.mockDataCache.get(filePath);
+    if (!contentPromise) {
+      contentPromise = fs.promises.readFile(filePath).then(content => {
+        try {
+          JSON.parse(content); // Validate JSON
+          return content;
+        } catch (e) {
+          if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
+          // Preserve the original error message for observability
+          const rejectedPromise = Promise.reject(e);
+          rejectedPromise.catch(() => {});
+          this.mockDataCache.set(filePath, rejectedPromise);
+          e.isInvalidJsonCache = true;
+          throw e;
+        }
+      });
+      if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
+      this.mockDataCache.set(filePath, contentPromise);
+    }
+
+    try {
+      return await contentPromise;
+    } catch (e) {
+      // If file reading failed (e.g. ENOENT after cache populate but before read resolves),
+      // do not permanently cache the failure as "Invalid JSON".
+      if (!e.isInvalidJsonCache) {
+        this.mockDataCache.delete(filePath);
+      }
+      throw e;
+    }
+  }
+
+  _decodeUriSafely(str, maxDepth = 5) {
+    if (!str.includes('%')) return { value: str, hasError: false };
+    let depth = 0;
+    let currentDecoded = str;
+    let hasError = false;
+    while (currentDecoded.includes('%') && depth < maxDepth) {
+      try {
+        const nextDecoded = decodeURIComponent(currentDecoded);
+        if (nextDecoded === currentDecoded) break;
+        currentDecoded = nextDecoded;
+      } catch (e) {
+        if (depth === 0) hasError = true;
+        break;
+      }
+      depth++;
+    }
+    return { value: currentDecoded, hasError };
+  }
+
+  _parseMockFile(file) {
+    const fileWithoutExt = file.slice(0, -5);
+    const topMethodEnd = fileWithoutExt.indexOf('-');
+    if (topMethodEnd !== -1 && /^[A-Z]+$/.test(fileWithoutExt.slice(0, topMethodEnd))) {
+      return {
+        method: fileWithoutExt.slice(0, topMethodEnd),
+        fileRoute: '/' + fileWithoutExt.slice(topMethodEnd + 1),
+        explicitMethod: true
+      };
+    }
+
+    const basename = path.posix.basename(fileWithoutExt);
+    const dirname = path.posix.dirname(fileWithoutExt);
+    const baseMethodEnd = basename.indexOf('-');
+    if (baseMethodEnd !== -1 && /^[A-Z]+$/.test(basename.slice(0, baseMethodEnd))) {
+      const nameWithoutMethod = basename.slice(baseMethodEnd + 1);
+      return {
+        method: basename.slice(0, baseMethodEnd),
+        fileRoute: '/' + (dirname === '.' ? '' : dirname + '/') + nameWithoutMethod,
+        explicitMethod: true
+      };
+    }
+
+    return {
+      method: 'GET',
+      fileRoute: '/' + fileWithoutExt,
+      explicitMethod: false
+    };
+  }
+
   async handleRequest(req, res, next) {
     this.getMockFiles(); // Ensure mock files cache is ready for resolveMockPath
     // Try to find mock file
@@ -107,38 +194,7 @@ class MoqServer {
 
     if (mockFile) {
       try {
-        let contentPromise = this.mockDataCache.get(mockFile);
-        if (!contentPromise) {
-          contentPromise = fs.promises.readFile(mockFile).then(content => {
-            try {
-              JSON.parse(content); // Validate JSON
-              return content;
-            } catch (e) {
-              if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
-              // Preserve the original error message for observability
-              const rejectedPromise = Promise.reject(e);
-              rejectedPromise.catch(() => {});
-              this.mockDataCache.set(mockFile, rejectedPromise);
-              e.isInvalidJsonCache = true;
-              throw e;
-            }
-          });
-          if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
-          this.mockDataCache.set(mockFile, contentPromise);
-        }
-
-        let content;
-        try {
-          content = await contentPromise;
-        } catch (e) {
-          // If file reading failed (e.g. ENOENT after cache populate but before read resolves),
-          // we should not permanently cache the failure as "Invalid JSON".
-          // The original code only cached `null` if JSON parsing failed.
-          if (!e.isInvalidJsonCache) {
-             this.mockDataCache.delete(mockFile);
-          }
-          throw e;
-        }
+        const content = await this._readMockFile(mockFile);
 
         // Optionally read meta file for status/headers (future)
         res.status(200);
@@ -158,6 +214,10 @@ class MoqServer {
   }
 
   resolveMockPath(method, route) {
+    if (!this.mockFilesCache) {
+      this.getMockFiles();
+    }
+
     const cacheKey = `${method}:${route}`;
     const cachedRoute = this.routeCache.get(cacheKey);
     if (cachedRoute) {
@@ -173,53 +233,17 @@ class MoqServer {
       this.routeCache.clear();
     }
 
-    let decodedRoute = route;
-    if (route.includes('%')) {
-      let depth = 0;
-      let currentDecoded = route;
-      let hasError = false;
-      while (currentDecoded.includes('%') && depth < 5) {
-        try {
-          const nextDecoded = decodeURIComponent(currentDecoded);
-          if (nextDecoded === currentDecoded) break;
-          currentDecoded = nextDecoded;
-        } catch (e) {
-          if (depth === 0) hasError = true;
-          break;
-        }
-        depth++;
-      }
-      if (hasError) return null;
-      decodedRoute = currentDecoded;
-    }
+    const { value: decoded, hasError } = this._decodeUriSafely(route);
+    if (hasError) return null;
 
     // Directory traversal prevention
-    if (decodedRoute.includes('..')) {
+    if (decoded.includes('..')) {
       return null;
     }
 
-    decodedRoute = this._trimTrailingSlashes(decodedRoute);
+    const decodedRoute = this._trimTrailingSlashes(decoded);
 
-    const exactMatchPath = `${method}-${decodedRoute}.json`;
-    const defaultGetPath = `${decodedRoute}.json`;
-    const exactMatchPathNoLeadingSlash = `${method}-${decodedRoute.slice(1)}.json`;
-    const defaultGetPathNoLeadingSlash = `${decodedRoute.slice(1)}.json`;
-
-    // The decodedRoute starts with a slash, e.g. `/api/users`.
-    // The readDirRecursive output returns relative paths like `api/users.json`.
-    // We should check both.
-
-    let matchedPath = null;
-    if (this.mockFilesSet.has(exactMatchPath)) {
-      matchedPath = exactMatchPath;
-    } else if (this.mockFilesSet.has(exactMatchPathNoLeadingSlash)) {
-      matchedPath = exactMatchPathNoLeadingSlash;
-    } else if (method === 'GET' && this.mockFilesSet.has(defaultGetPath)) {
-      matchedPath = defaultGetPath;
-    } else if (method === 'GET' && this.mockFilesSet.has(defaultGetPathNoLeadingSlash)) {
-      matchedPath = defaultGetPathNoLeadingSlash;
-    }
-
+    const matchedPath = this.staticRoutes.get(`${method}:${decodedRoute}`);
     if (matchedPath) {
       const p = path.join(this.mocksDir, matchedPath);
       this.routeCache.set(cacheKey, p);
@@ -238,29 +262,14 @@ class MoqServer {
     const dynamicCandidates = this.dynamicRoutes.get(`${method}:${partsLength}`);
     if (dynamicCandidates) {
       const parts = route.split('/');
-      let decoded = false;
+      let decodedParts = false;
 
       for (const candidate of dynamicCandidates) {
-        if (!decoded) {
+        if (!decodedParts) {
           for (let j = 0; j < parts.length; j++) {
-            const part = parts[j];
-            if (part.includes('%')) {
-              let depth = 0;
-              let currentDecoded = part;
-              while (currentDecoded.includes('%') && depth < 5) {
-                try {
-                  const nextDecoded = decodeURIComponent(currentDecoded);
-                  if (nextDecoded === currentDecoded) break;
-                  currentDecoded = nextDecoded;
-                } catch (e) {
-                  break;
-                }
-                depth++;
-              }
-              parts[j] = currentDecoded;
-            }
+            parts[j] = this._decodeUriSafely(parts[j]).value;
           }
-          decoded = true;
+          decodedParts = true;
         }
 
         let match = true;
@@ -288,33 +297,19 @@ class MoqServer {
     if (!fs.existsSync(this.mocksDir)) {
       this.mockFilesCache = [];
       this.mockFilesSet = new Set();
+      this.staticRoutes = new Map();
       this.dynamicRoutes = new Map();
       return this.mockFilesCache;
     }
     this.mockFilesCache = this.readDirRecursive(this.mocksDir, '');
     this.mockFilesSet = new Set(this.mockFilesCache);
-
+    this.staticRoutes = new Map();
     this.dynamicRoutes = new Map();
+
     for (const file of this.mockFilesCache) {
       if (!file.endsWith('.json')) continue;
 
-      const basename = require('path').basename(file);
-      const dirname = require('path').dirname(file);
-      const methodEnd = basename.indexOf('-');
-
-      let method, fileRoute;
-
-      if (methodEnd !== -1 && /^[A-Z]+$/.test(basename.slice(0, methodEnd))) {
-        method = basename.slice(0, methodEnd);
-        const nameWithoutMethod = basename.slice(methodEnd + 1);
-        fileRoute = (dirname === '.' ? '' : dirname + '/') + nameWithoutMethod.slice(0, -5);
-      } else {
-        method = 'GET';
-        fileRoute = file.slice(0, -5);
-      }
-      // Ensure fileRoute always starts with a slash to match route splitting logic
-      fileRoute = '/' + fileRoute;
-
+      const { method, fileRoute, explicitMethod } = this._parseMockFile(file);
 
       if (fileRoute.includes(':')) {
         const parts = fileRoute.split('/');
@@ -329,6 +324,11 @@ class MoqServer {
           file,
           parts
         });
+      } else {
+        const key = `${method}:${fileRoute}`;
+        if (explicitMethod || !this.staticRoutes.has(key)) {
+          this.staticRoutes.set(key, file);
+        }
       }
     }
 
@@ -366,35 +366,7 @@ class MoqServer {
     if (this.mockFilesSet && this.mockFilesSet.has('404.json')) {
       const fallback = path.join(this.mocksDir, '404.json');
       try {
-        let contentPromise = this.mockDataCache.get(fallback);
-        if (!contentPromise) {
-          contentPromise = fs.promises.readFile(fallback).then(content => {
-            try {
-              JSON.parse(content); // Validate JSON
-              return content;
-            } catch (e) {
-              if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
-              // Preserve the original error message for observability
-              const rejectedPromise = Promise.reject(e);
-              rejectedPromise.catch(() => {});
-              this.mockDataCache.set(fallback, rejectedPromise);
-              e.isInvalidJsonCache = true;
-              throw e;
-            }
-          });
-          if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
-          this.mockDataCache.set(fallback, contentPromise);
-        }
-
-        let content;
-        try {
-          content = await contentPromise;
-        } catch (e) {
-          if (!e.isInvalidJsonCache) {
-             this.mockDataCache.delete(fallback);
-          }
-          throw e;
-        }
+        const content = await this._readMockFile(fallback);
 
         res.status(404);
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -425,7 +397,7 @@ class MoqServer {
       port: this.proxyPort,
       path: targetPath,
       method: req.method,
-      headers: { ...req.headers, host: this.proxyHostname },
+      headers: { ...req.headers, host: this.proxyHost || this.proxyHostname },
       agent: this.proxyIsHttps ? this.httpsAgent : this.httpAgent
     };
 
@@ -448,8 +420,10 @@ class MoqServer {
           proxyRes.destroy(err);
         });
         res.on('close', () => {
-          proxyRes.destroy();
-          proxyReq.destroy();
+          if (!res.writableEnded) {
+            proxyRes.destroy();
+            proxyReq.destroy();
+          }
         });
         proxyRes.pipe(res);
       });
@@ -517,13 +491,14 @@ class MoqServer {
     this.mockFilesCache = null;
     this.mockDataCache.clear();
     this.mockFilesSet = null;
+    this.staticRoutes = null;
     this.dynamicRoutes = null;
     this.routeCache.clear();
     console.log('🔄 Mocks reloaded');
   }
 
   start() {
-    this.app.listen(this.port, () => {
+    return this.app.listen(this.port, () => {
       console.log(`🚀 moq http://localhost:${this.port}`);
       console.log(`📁 Mocks dir: ${this.mocksDir}`);
       if (this.proxyMode) console.log(`🔗 Proxy → ${this.proxyTarget}`);
