@@ -1,6 +1,7 @@
 # CHANGELOG.md
 
 ## [Unreleased]
+- fix: implement advertised CORS headers and `OPTIONS` preflight handling in `MoqServer` (with safe header reflection); restrict mock method-prefix parsing to valid HTTP methods; fix proxy timeout 504/502 race and early client-disconnect cleanup; add watcher error handler, `close()` resource cleanup, hot-reload cache isolation, and CLI `--port` range validation.
 - fix: point `npm start` and `npm run dev` scripts to `bin/cli.js` so they start the server instead of exiting immediately.
 - fix: unify static and dynamic HTTP method-prefix parsing in `MoqServer` (support both `POST-api/...` and `api/POST-...`, prevent `GET /POST-api/...` bleed, preserve `port: 0`, and reject non-HTTP/HTTPS proxy URLs).
 - docs: correct install instructions to `@shenald/moq` (`moq-server` does not exist on npm); replace inaccurate TypeScript badge/claims with Node.js; remove undocumented `--delay` flag; document `--no-reload` and proxy mode.

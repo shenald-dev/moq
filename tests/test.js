@@ -8,23 +8,26 @@ const path = require('path');
 const assert = require('assert');
 
 // Test utilities
-function request(method, pathStr, port, body = null) {
+function request(method, pathStr, port, body = null, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const options = {
       hostname: 'localhost',
       port,
       path: pathStr,
       method,
-      headers: body ? { 'Content-Type': 'application/json' } : {}
+      headers: {
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...extraHeaders
+      }
     };
     const req = http.request(options, res => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {
         try {
-          resolve({ status: res.statusCode, body: JSON.parse(data) });
+          resolve({ status: res.statusCode, headers: res.headers, body: JSON.parse(data) });
         } catch {
-          resolve({ status: res.statusCode, body: data });
+          resolve({ status: res.statusCode, headers: res.headers, body: data });
         }
       });
     });
@@ -502,7 +505,125 @@ async function runTests() {
     failed++;
   }
 
+  // Test 16: CORS headers & OPTIONS preflight
+  try {
+    const rGet = await request('GET', '/api/users', port);
+    assert.strictEqual(rGet.status, 200);
+    assert.strictEqual(rGet.headers['access-control-allow-origin'], '*');
+    assert.ok(rGet.headers['access-control-allow-methods'].includes('POST'));
+
+    const rPreflight = await request('OPTIONS', '/api/users', port, null, {
+      'Access-Control-Request-Headers': 'X-Custom-Header, Content-Type'
+    });
+    assert.strictEqual(rPreflight.status, 204);
+    assert.strictEqual(rPreflight.headers['access-control-allow-origin'], '*');
+    assert.strictEqual(rPreflight.headers['access-control-allow-headers'], 'X-Custom-Header, Content-Type');
+
+    const rBadHeader = await request('OPTIONS', '/api/users', port, null, {
+      'Access-Control-Request-Headers': 'Bad;Header<Value>'
+    });
+    assert.strictEqual(rBadHeader.status, 204);
+    assert.strictEqual(rBadHeader.headers['access-control-allow-headers'], 'Content-Type, Authorization, X-Requested-With');
+
+    console.log('✅ CORS headers and OPTIONS preflight');
+    passed++;
+  } catch (e) {
+    console.log('❌ CORS headers and OPTIONS preflight error', e);
+    failed++;
+  }
+
+  // Test 17: Non-HTTP uppercase prefixes are not misparsed as HTTP methods
+  try {
+    const fs = require('fs');
+    assert.deepStrictEqual(moqInstance._parseMockFile('api/US-states.json'), {
+      method: 'GET',
+      fileRoute: '/api/US-states',
+      explicitMethod: false
+    });
+    assert.deepStrictEqual(moqInstance._parseMockFile('API-v1/users.json'), {
+      method: 'GET',
+      fileRoute: '/API-v1/users',
+      explicitMethod: false
+    });
+    assert.deepStrictEqual(moqInstance._parseMockFile('api/POST-.json'), {
+      method: 'POST',
+      fileRoute: '/api',
+      explicitMethod: true
+    });
+
+    const usStatesFile = path.join(mocksDir, 'api', 'US-states.json');
+    fs.writeFileSync(usStatesFile, JSON.stringify({ states: ['CA', 'NY'] }));
+    try {
+      server.reloadMocks();
+      const rStates = await request('GET', '/api/US-states', port);
+      assert.strictEqual(rStates.status, 200);
+      assert.deepStrictEqual(rStates.body.states, ['CA', 'NY']);
+    } finally {
+      if (fs.existsSync(usStatesFile)) fs.unlinkSync(usStatesFile);
+      server.reloadMocks();
+    }
+
+    console.log('✅ Non-HTTP uppercase prefixes preserved as GET routes');
+    passed++;
+  } catch (e) {
+    console.log('❌ Non-HTTP uppercase prefixes error', e);
+    failed++;
+  }
+
+  // Test 18: Proxy timeout returns 504 (no 502 race) & start() updates ephemeral port 0
+  try {
+    const pendingRes = [];
+    const slowUpstream = http.createServer((req, res) => {
+      pendingRes.push(res);
+    });
+    await new Promise(r => slowUpstream.listen(0, r));
+    const slowPort = slowUpstream.address().port;
+
+    const timeoutProxy = new MoqServer({
+      port: 0,
+      mocksDir: path.join(__dirname, 'empty-mocks'),
+      proxy: true,
+      proxyTarget: `http://localhost:${slowPort}`,
+      proxyTimeout: 100,
+      noReload: true
+    });
+    const timeoutHttp = timeoutProxy.start();
+    await new Promise(r => timeoutHttp.on('listening', r));
+
+    try {
+      assert.ok(timeoutProxy.port > 0, 'start() should update port when bound to ephemeral port 0');
+      const rTimeout = await request('GET', '/slow-endpoint', timeoutProxy.port);
+      assert.strictEqual(rTimeout.status, 504, `Expected 504 Gateway timeout, got ${rTimeout.status}`);
+      assert.strictEqual(rTimeout.body.error, 'Gateway timeout');
+    } finally {
+      for (const r of pendingRes) r.destroy();
+      timeoutHttp.close();
+      slowUpstream.close();
+    }
+
+    console.log('✅ Proxy timeout returns 504 and start() resolves ephemeral port');
+    passed++;
+  } catch (e) {
+    console.log('❌ Proxy timeout / ephemeral port test error', e);
+    failed++;
+  }
+
+  // Test 19: CLI --port validation
+  try {
+    const { parseArgs } = require('../bin/cli.js');
+    assert.throws(() => parseArgs(['--port', 'abc']), RangeError);
+    assert.throws(() => parseArgs(['--port', '-1']), RangeError);
+    assert.throws(() => parseArgs(['--port', '70000']), RangeError);
+    assert.strictEqual(parseArgs(['--port', '0']).port, 0);
+    console.log('✅ CLI --port range validation');
+    passed++;
+  } catch (e) {
+    console.log('❌ CLI --port validation error', e);
+    failed++;
+  }
+
   // Cleanup
+  server.close();
   httpServer.close();
 
   console.log(`\n📊 Tests: ${passed} passed, ${failed} failed`);

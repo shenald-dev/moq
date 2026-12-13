@@ -11,6 +11,9 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 
+const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
+const SAFE_HEADER_LIST_RE = /^[\w\s,.-]+$/;
+
 class MoqServer {
   _trimTrailingSlashes(str) {
     if (str.length === 0) return str;
@@ -24,6 +27,7 @@ class MoqServer {
     this.mocksDir = options.mocksDir || './mocks';
     this.proxyMode = options.proxy || false;
     this.proxyTarget = options.proxyTarget;
+    this.proxyTimeout = options.proxyTimeout !== undefined && options.proxyTimeout !== null ? options.proxyTimeout : 10000;
     this.noReload = options.noReload || false;
 
     if (this.proxyMode && this.proxyTarget) {
@@ -68,6 +72,19 @@ class MoqServer {
   }
 
   setupMiddleware() {
+    // CORS middleware (advertised zero-config browser support)
+    this.app.use((req, res, next) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
+      const requestedHeaders = req.headers['access-control-request-headers'];
+      const allowHeaders =
+        typeof requestedHeaders === 'string' && SAFE_HEADER_LIST_RE.test(requestedHeaders)
+          ? requestedHeaders
+          : 'Content-Type, Authorization, X-Requested-With';
+      res.setHeader('Access-Control-Allow-Headers', allowHeaders);
+      next();
+    });
+
     // Logging middleware
     this.app.use((req, res, next) => {
       console.log(`[${req.method}] ${req.path}`);
@@ -101,24 +118,27 @@ class MoqServer {
   }
 
   async _readMockFile(filePath) {
-    let contentPromise = this.mockDataCache.get(filePath);
+    const cache = this.mockDataCache;
+    let contentPromise = cache.get(filePath);
     if (!contentPromise) {
       contentPromise = fs.promises.readFile(filePath).then(content => {
         try {
           JSON.parse(content); // Validate JSON
           return content;
         } catch (e) {
-          if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
-          // Preserve the original error message for observability
-          const rejectedPromise = Promise.reject(e);
-          rejectedPromise.catch(() => {});
-          this.mockDataCache.set(filePath, rejectedPromise);
+          if (this.mockDataCache === cache) {
+            if (cache.size > 10000) cache.clear();
+            // Preserve the original error message for observability
+            const rejectedPromise = Promise.reject(e);
+            rejectedPromise.catch(() => {});
+            cache.set(filePath, rejectedPromise);
+          }
           e.isInvalidJsonCache = true;
           throw e;
         }
       });
-      if (this.mockDataCache.size > 10000) this.mockDataCache.clear();
-      this.mockDataCache.set(filePath, contentPromise);
+      if (cache.size > 10000) cache.clear();
+      cache.set(filePath, contentPromise);
     }
 
     try {
@@ -126,8 +146,8 @@ class MoqServer {
     } catch (e) {
       // If file reading failed (e.g. ENOENT after cache populate but before read resolves),
       // do not permanently cache the failure as "Invalid JSON".
-      if (!e.isInvalidJsonCache) {
-        this.mockDataCache.delete(filePath);
+      if (!e.isInvalidJsonCache && this.mockDataCache === cache) {
+        cache.delete(filePath);
       }
       throw e;
     }
@@ -155,29 +175,35 @@ class MoqServer {
   _parseMockFile(file) {
     const fileWithoutExt = file.slice(0, -5);
     const topMethodEnd = fileWithoutExt.indexOf('-');
-    if (topMethodEnd !== -1 && /^[A-Z]+$/.test(fileWithoutExt.slice(0, topMethodEnd))) {
-      return {
-        method: fileWithoutExt.slice(0, topMethodEnd),
-        fileRoute: '/' + fileWithoutExt.slice(topMethodEnd + 1),
-        explicitMethod: true
-      };
+    if (topMethodEnd !== -1) {
+      const topMethod = fileWithoutExt.slice(0, topMethodEnd);
+      if (HTTP_METHODS.has(topMethod)) {
+        return {
+          method: topMethod,
+          fileRoute: this._trimTrailingSlashes('/' + fileWithoutExt.slice(topMethodEnd + 1)),
+          explicitMethod: true
+        };
+      }
     }
 
     const basename = path.posix.basename(fileWithoutExt);
     const dirname = path.posix.dirname(fileWithoutExt);
     const baseMethodEnd = basename.indexOf('-');
-    if (baseMethodEnd !== -1 && /^[A-Z]+$/.test(basename.slice(0, baseMethodEnd))) {
-      const nameWithoutMethod = basename.slice(baseMethodEnd + 1);
-      return {
-        method: basename.slice(0, baseMethodEnd),
-        fileRoute: '/' + (dirname === '.' ? '' : dirname + '/') + nameWithoutMethod,
-        explicitMethod: true
-      };
+    if (baseMethodEnd !== -1) {
+      const baseMethod = basename.slice(0, baseMethodEnd);
+      if (HTTP_METHODS.has(baseMethod)) {
+        const nameWithoutMethod = basename.slice(baseMethodEnd + 1);
+        return {
+          method: baseMethod,
+          fileRoute: this._trimTrailingSlashes('/' + (dirname === '.' ? '' : dirname + '/') + nameWithoutMethod),
+          explicitMethod: true
+        };
+      }
     }
 
     return {
       method: 'GET',
-      fileRoute: '/' + fileWithoutExt,
+      fileRoute: this._trimTrailingSlashes('/' + fileWithoutExt),
       explicitMethod: false
     };
   }
@@ -206,6 +232,12 @@ class MoqServer {
         console.error(`Mock error: ${err.message}`);
         res.status(500).json({ error: 'Mock file error' });
       }
+      return;
+    }
+
+    // Respond to CORS preflight requests when no explicit OPTIONS mock or proxy handles them
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
       return;
     }
 
@@ -274,7 +306,13 @@ class MoqServer {
 
         let match = true;
         for (let i = 0; i < candidate.parts.length; i++) {
-          if (candidate.parts[i].charCodeAt(0) === 58 && candidate.parts[i].length > 1) continue;
+          if (candidate.parts[i].charCodeAt(0) === 58 && candidate.parts[i].length > 1) {
+            if (parts[i].length === 0) {
+              match = false;
+              break;
+            }
+            continue;
+          }
 
           if (candidate.parts[i] !== parts[i]) {
             match = false;
@@ -435,18 +473,27 @@ class MoqServer {
       return;
     }
 
-    // Timeout after 10s to prevent hanging on slow/unresponsive upstreams
-    proxyReq.setTimeout(10000, () => {
-      proxyReq.destroy();
+    // Timeout to prevent hanging on slow/unresponsive upstreams
+    let timedOut = false;
+    proxyReq.setTimeout(this.proxyTimeout, () => {
+      timedOut = true;
       if (!res.headersSent) {
         res.status(504).json({ error: 'Gateway timeout' });
       }
+      proxyReq.destroy();
     });
 
     proxyReq.on('error', err => {
+      if (timedOut) return;
       console.error('Proxy error:', err.message);
       if (!res.headersSent) {
         res.status(502).json({ error: 'Bad gateway' });
+      }
+    });
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        proxyReq.destroy();
       }
     });
 
@@ -476,6 +523,9 @@ class MoqServer {
       console.log(`🗑️ Mock removed: ${path}`);
       this.scheduleReload();
     });
+    this.watcher.on('error', err => {
+      console.error('Watcher error:', err.message);
+    });
   }
 
   scheduleReload() {
@@ -489,7 +539,7 @@ class MoqServer {
 
   reloadMocks() {
     this.mockFilesCache = null;
-    this.mockDataCache.clear();
+    this.mockDataCache = new Map();
     this.mockFilesSet = null;
     this.staticRoutes = null;
     this.dynamicRoutes = null;
@@ -497,12 +547,35 @@ class MoqServer {
     console.log('🔄 Mocks reloaded');
   }
 
+  close() {
+    if (this.reloadTimeout) {
+      clearTimeout(this.reloadTimeout);
+      this.reloadTimeout = null;
+    }
+    if (this.watcher) {
+      this.watcher.close();
+      this.watcher = null;
+    }
+    if (this.httpAgent) {
+      this.httpAgent.destroy();
+    }
+    if (this.httpsAgent) {
+      this.httpsAgent.destroy();
+    }
+  }
+
   start() {
-    return this.app.listen(this.port, () => {
+    const server = this.app.listen(this.port, () => {
+      const addr = server.address();
+      if (addr && typeof addr === 'object') {
+        this.port = addr.port;
+      }
       console.log(`🚀 moq http://localhost:${this.port}`);
       console.log(`📁 Mocks dir: ${this.mocksDir}`);
       if (this.proxyMode) console.log(`🔗 Proxy → ${this.proxyTarget}`);
     });
+    server.on('close', () => this.close());
+    return server;
   }
 }
 

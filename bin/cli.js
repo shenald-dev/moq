@@ -39,6 +39,10 @@ function parseArgs(args = hideBin(process.argv)) {
     .alias('help', 'h')
     .argv;
 
+  if (!Number.isInteger(argv.port) || argv.port < 0 || argv.port > 65535) {
+    throw new RangeError(`Invalid port: ${argv.port}. Expected an integer between 0 and 65535.`);
+  }
+
   const noReload = argv['no-reload'] === true || argv.reload === false || Boolean(argv.noReload);
 
   return {
@@ -51,9 +55,14 @@ function parseArgs(args = hideBin(process.argv)) {
 }
 
 if (require.main === module) {
-  const options = parseArgs();
-  const server = new MoqServer(options);
-  server.start();
+  try {
+    const options = parseArgs();
+    const server = new MoqServer(options);
+    server.start();
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
 }
 
 module.exports = { parseArgs };
